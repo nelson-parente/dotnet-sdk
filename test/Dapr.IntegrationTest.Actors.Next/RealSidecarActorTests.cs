@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +31,7 @@ using Dapr.Testcontainers.Harnesses;
 using Dapr.Testcontainers.Xunit.Attributes;
 using Google.Protobuf;
 using Grpc.Core;
+using Grpc.Core.Interceptors;
 using Grpc.Net.Client;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -46,7 +49,9 @@ namespace Dapr.IntegrationTest.Actors.Next;
 /// </summary>
 public sealed partial class RealSidecarActorTests : IAsyncLifetime
 {
+    private const int MaxStartAttempts = 5;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan ReadinessAttemptTimeout = TimeSpan.FromSeconds(10);
     private DaprTestEnvironment? environment;
     private DaprdContainer? daprd;
     private WebApplication? app;
@@ -54,6 +59,27 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
 
     /// <inheritdoc />
     public async ValueTask InitializeAsync()
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await StartAsync();
+                break;
+            }
+            catch (Exception ex) when (attempt < MaxStartAttempts && IsPortConflict(ex))
+            {
+                // GetAvailablePort does not reserve the port. Another socket can take it before the
+                // application or the sidecar binds it, so start again with new ports.
+                TestContext.Current.TestOutputHelper?.WriteLine($"Start attempt {attempt} lost a port: {ex.Message}");
+            }
+        }
+
+        client = app!.Services.CreateScope().ServiceProvider.GetRequiredService<P.Dapr.DaprClient>();
+        await WaitForActorRuntimeAsync();
+    }
+
+    private async Task StartAsync()
     {
         Probe.Reset();
         var componentsDir = TestDirectoryManager.CreateTestDirectory("actors-next-components");
@@ -112,26 +138,24 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
         }
         catch
         {
-            if (app is not null)
-            {
-                await app.DisposeAsync();
-            }
-
-            if (daprd is not null)
-            {
-                await daprd.DisposeAsync();
-            }
-
-            if (environment is not null)
-            {
-                await environment.DisposeAsync();
-            }
-
+            await DisposeAsync();
             throw;
         }
+    }
 
-        client = app.Services.CreateScope().ServiceProvider.GetRequiredService<P.Dapr.DaprClient>();
-        await WaitForActorRuntimeAsync();
+    private static bool IsPortConflict(Exception? exception)
+    {
+        for (; exception is not null; exception = exception.InnerException)
+        {
+            if (exception is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse } ||
+                exception.Message.Contains("port is already allocated", StringComparison.Ordinal) ||
+                exception.Message.Contains("address already in use", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <inheritdoc />
@@ -140,16 +164,19 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
         if (app is not null)
         {
             await app.DisposeAsync();
+            app = null;
         }
 
         if (daprd is not null)
         {
             await daprd.DisposeAsync();
+            daprd = null;
         }
 
         if (environment is not null)
         {
             await environment.DisposeAsync();
+            environment = null;
         }
     }
 
@@ -159,7 +186,7 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
         builder.Services.AddSingleton(_ =>
         {
             var endpoint = builder.Configuration["DAPR_GRPC_ENDPOINT"] ?? throw new InvalidOperationException("Missing Dapr gRPC endpoint.");
-            return new P.Dapr.DaprClient(GrpcChannel.ForAddress(endpoint));
+            return new P.Dapr.DaprClient(GrpcChannel.ForAddress(endpoint).Intercept(new ActorPlacementInterceptor()));
         });
         builder.Services.AddSingleton<RecordingActorStateStore>(sp =>
             new RecordingActorStateStore(new DaprSidecarActorStateStore(sp.GetRequiredService<P.Dapr.DaprClient>())));
@@ -506,23 +533,27 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
     private async Task WaitForActorRuntimeAsync()
     {
         using var cts = new CancellationTokenSource(Timeout);
-        while (true)
+        RpcException? lastError = null;
+        while (!cts.IsCancellationRequested)
         {
-            if (cts.IsCancellationRequested)
-            {
-                throw new TimeoutException($"Actor runtime did not become ready. Advertisements=[{string.Join(",", Probe.Advertisements)}]. StreamErrors=[{string.Join(" | ", Probe.StreamErrors.Select(static ex => ex.Message))}].");
-            }
-
+            // Bound each attempt, so that one call that never returns does not use the whole timeout.
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            attempt.CancelAfter(ReadinessAttemptTimeout);
             try
             {
-                await client!.InvokeActorAsync(CreateInvoke("ProtocolActor", "ready", "Ping", ReadOnlyMemory<byte>.Empty), cancellationToken: cts.Token);
+                await client!.InvokeActorAsync(CreateInvoke("ProtocolActor", "ready", "Ping", ReadOnlyMemory<byte>.Empty), cancellationToken: attempt.Token);
                 return;
             }
-            catch (RpcException) when (!cts.IsCancellationRequested)
+            catch (RpcException ex)
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(250), cts.Token);
+                lastError = ex;
+                await Task.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None);
             }
         }
+
+        throw new TimeoutException(
+            $"Actor runtime did not become ready. Advertisements=[{string.Join(",", Probe.Advertisements)}]. StreamErrors=[{string.Join(" | ", Probe.StreamErrors.Select(static ex => ex.Message))}].",
+            lastError);
     }
 
     private async Task<int> ReadReminderStateAsync(string actorId, CancellationToken cancellationToken)
@@ -556,6 +587,60 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
             }
 
             await Task.Delay(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+        }
+    }
+}
+
+/// <summary>
+/// Repeats an actor invocation until placement has a host for the actor type.
+/// </summary>
+/// <remarks>
+/// Each actor type registers on its own stream, so one type can be ready before another. The sidecar rejects an
+/// invocation for a type that has no host before it reaches an actor, so the repeat has no side effects.
+/// </remarks>
+internal sealed class ActorPlacementInterceptor : Interceptor
+{
+    private static readonly TimeSpan PlacementTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(200);
+
+    /// <inheritdoc />
+    public override AsyncUnaryCall<TResponse> AsyncUnaryCall<TRequest, TResponse>(
+        TRequest request,
+        ClientInterceptorContext<TRequest, TResponse> context,
+        AsyncUnaryCallContinuation<TRequest, TResponse> continuation)
+    {
+        if (request is not P.InvokeActorRequest)
+        {
+            return continuation(request, context);
+        }
+
+        var call = continuation(request, context);
+        return new AsyncUnaryCall<TResponse>(
+            RetryAsync(),
+            _ => call.ResponseHeadersAsync,
+            _ => call.GetStatus(),
+            _ => call.GetTrailers(),
+            _ => call.Dispose(),
+            new object());
+
+        async Task<TResponse> RetryAsync()
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    return await call.ResponseAsync.ConfigureAwait(false);
+                }
+                catch (RpcException ex) when (
+                    ex.StatusCode == StatusCode.FailedPrecondition &&
+                    ex.Status.Detail.Contains("did not find address for actor", StringComparison.Ordinal) &&
+                    elapsed.Elapsed < PlacementTimeout)
+                {
+                    await Task.Delay(RetryDelay, context.Options.CancellationToken).ConfigureAwait(false);
+                    call = continuation(request, context);
+                }
+            }
         }
     }
 }
