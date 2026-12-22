@@ -34,7 +34,11 @@ namespace Dapr.Common.Test;
 
 public sealed class DaprRuntimeCapabilitiesTests
 {
-    private static readonly TimeSpan ReflectionTimeout = TimeSpan.FromMilliseconds(200);
+    // The first request in the process also pays for the start of the test server and the gRPC client. Keep the
+    // timeouts well above that cost, or the lookup ends before the request reaches the service.
+    private static readonly TimeSpan HangingLookupTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan CompletedLookupTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan SignalTimeout = TimeSpan.FromSeconds(10);
 
     [Fact]
     public async Task GetMethodSupportAsync_WhenReflectionNeverCompletes_ReturnsUnknown()
@@ -42,7 +46,7 @@ public sealed class DaprRuntimeCapabilitiesTests
         var testCancellationToken = TestContext.Current.CancellationToken;
         var reflection = ReflectionService.Hanging();
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(ReflectionTimeout);
+        var capabilities = server.CreateCapabilities(HangingLookupTimeout);
         var stopwatch = Stopwatch.StartNew();
 
         var support = await capabilities.GetMethodSupportAsync(
@@ -51,7 +55,7 @@ public sealed class DaprRuntimeCapabilitiesTests
 
         Assert.Equal(DaprRuntimeSupport.Unknown, support);
         Assert.Equal(1, reflection.CallCount);
-        Assert.InRange(stopwatch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(2));
+        Assert.InRange(stopwatch.Elapsed, TimeSpan.Zero, SignalTimeout);
     }
 
     [Fact]
@@ -60,7 +64,7 @@ public sealed class DaprRuntimeCapabilitiesTests
         var testCancellationToken = TestContext.Current.CancellationToken;
         var reflection = ReflectionService.Hanging();
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(TimeSpan.FromSeconds(2));
+        var capabilities = server.CreateCapabilities(HangingLookupTimeout);
 
         var calls = Enumerable.Range(0, 20)
             .Select(index => capabilities.GetMethodSupportAsync(
@@ -68,8 +72,8 @@ public sealed class DaprRuntimeCapabilitiesTests
                 testCancellationToken))
             .ToArray();
 
-        await reflection.RequestReceived.WaitAsync(TimeSpan.FromSeconds(1), testCancellationToken);
-        var results = await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(3), testCancellationToken);
+        await reflection.RequestReceived.WaitAsync(SignalTimeout, testCancellationToken);
+        var results = await Task.WhenAll(calls).WaitAsync(SignalTimeout, testCancellationToken);
 
         Assert.All(results, result => Assert.Equal(DaprRuntimeSupport.Unknown, result));
         Assert.Equal(1, reflection.CallCount);
@@ -85,23 +89,23 @@ public sealed class DaprRuntimeCapabilitiesTests
             hangingService,
             CreateDescriptor(availableService, "AvailableMethod"));
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(TimeSpan.FromSeconds(2));
+        var capabilities = server.CreateCapabilities(HangingLookupTimeout);
 
         var hangingLookup = capabilities.GetMethodSupportAsync(
             $"{hangingService}/BulkPublishEvent",
             testCancellationToken);
-        await reflection.HangingRequestReceived.WaitAsync(TimeSpan.FromSeconds(1), testCancellationToken);
+        await reflection.HangingRequestReceived.WaitAsync(SignalTimeout, testCancellationToken);
 
         var availableLookup = capabilities.GetMethodSupportAsync(
             $"{availableService}/AvailableMethod",
             testCancellationToken);
 
-        await reflection.AvailableRequestReceived.WaitAsync(TimeSpan.FromSeconds(1), testCancellationToken);
+        await reflection.AvailableRequestReceived.WaitAsync(SignalTimeout, testCancellationToken);
         Assert.Equal(DaprRuntimeSupport.Supported, await availableLookup);
         Assert.False(hangingLookup.IsCompleted);
         Assert.Equal(
             DaprRuntimeSupport.Unknown,
-            await hangingLookup.WaitAsync(TimeSpan.FromSeconds(3), testCancellationToken));
+            await hangingLookup.WaitAsync(SignalTimeout, testCancellationToken));
         Assert.Equal(2, reflection.CallCount);
     }
 
@@ -113,13 +117,13 @@ public sealed class DaprRuntimeCapabilitiesTests
         var reflection = ReflectionService.BlockedUntilReleased(
             CreateDescriptor(serviceName, "BulkPublishEvent"));
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(TimeSpan.FromSeconds(2));
+        var capabilities = server.CreateCapabilities(HangingLookupTimeout);
         using var callerCancellation = new CancellationTokenSource();
 
         var cancelledLookup = capabilities.GetMethodSupportAsync(
             $"{serviceName}/BulkPublishEvent",
             callerCancellation.Token);
-        await reflection.RequestReceived.WaitAsync(TimeSpan.FromSeconds(1), testCancellationToken);
+        await reflection.RequestReceived.WaitAsync(SignalTimeout, testCancellationToken);
         callerCancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledLookup);
@@ -145,7 +149,7 @@ public sealed class DaprRuntimeCapabilitiesTests
         var testCancellationToken = TestContext.Current.CancellationToken;
         var reflection = ReflectionService.Failing(statusCode);
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(ReflectionTimeout);
+        var capabilities = server.CreateCapabilities(CompletedLookupTimeout);
 
         var first = await capabilities.GetMethodSupportAsync(
             "dapr.proto.runtime.v1.Dapr/BulkPublishEvent",
@@ -167,7 +171,7 @@ public sealed class DaprRuntimeCapabilitiesTests
         var reflection = ReflectionService.Successful(
             CreateDescriptor(serviceName, "BulkPublishEvent", "PublishEvent"));
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(ReflectionTimeout);
+        var capabilities = server.CreateCapabilities(CompletedLookupTimeout);
 
         var bulkPublishSupport = await capabilities.GetMethodSupportAsync(
             $"{serviceName}/BulkPublishEvent",
@@ -191,7 +195,7 @@ public sealed class DaprRuntimeCapabilitiesTests
         var testCancellationToken = TestContext.Current.CancellationToken;
         var reflection = ReflectionService.Hanging();
         await using var server = await ReflectionTestServer.StartAsync(reflection, testCancellationToken);
-        var capabilities = server.CreateCapabilities(ReflectionTimeout);
+        var capabilities = server.CreateCapabilities(HangingLookupTimeout);
 
         var first = await capabilities.GetServiceSupportAsync(
             "dapr.proto.runtime.v1.Dapr",
