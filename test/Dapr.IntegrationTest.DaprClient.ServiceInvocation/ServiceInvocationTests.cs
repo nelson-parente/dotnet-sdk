@@ -121,6 +121,8 @@ internal sealed class ServiceInvocationContext(
     public ServiceInvocationHarness Harness { get; } = harness;
     public string AppId { get; } = appId;
 
+    public T GetRequiredService<T>() where T : notnull => application.GetRequiredService<T>();
+
     public async ValueTask DisposeAsync()
     {
         await application.DisposeAsync();

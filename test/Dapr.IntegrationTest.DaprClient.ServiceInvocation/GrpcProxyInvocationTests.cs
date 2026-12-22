@@ -78,7 +78,16 @@ public sealed class GrpcProxyInvocationTests
         var exception = await Assert.ThrowsAsync<RpcException>(async () =>
             await client.DelayedResponseAsync(new Empty(), options));
 
-        Assert.Equal(StatusCode.DeadlineExceeded, exception.StatusCode);
+        // The client and the sidecar each run a timer for the same deadline. If the sidecar's timer ends first,
+        // the sidecar resets the stream and the client reports Cancelled.
+        Assert.True(
+            exception.StatusCode is StatusCode.DeadlineExceeded or StatusCode.Cancelled,
+            $"Unexpected status: {exception.Status}");
+        Assert.False(cts.IsCancellationRequested);
+
+        var deadline = context.GetRequiredService<MessageRepository>().DelayedResponseDeadline;
+        Assert.NotNull(deadline);
+        Assert.InRange(deadline.Value, DateTime.UnixEpoch, DateTime.UtcNow.AddMinutes(1));
     }
 
     private static Messager.MessagerClient CreateClient(ServiceInvocationContext context)
@@ -124,6 +133,12 @@ internal sealed class MessageRepository
 {
     private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> messages = new();
 
+    /// <summary>
+    /// The deadline that the application received with the last <c>DelayedResponse</c> call.
+    /// It is <see cref="DateTime.MaxValue"/> if the call had no deadline.
+    /// </summary>
+    public DateTime? DelayedResponseDeadline { get; set; }
+
     public void Add(string recipient, string message) =>
         messages.GetOrAdd(recipient, _ => new ConcurrentQueue<string>()).Enqueue(message);
 
@@ -155,6 +170,7 @@ internal sealed class MessagerService(MessageRepository repository) : Messager.M
 
     public override async Task<Empty> DelayedResponse(Empty request, ServerCallContext context)
     {
+        repository.DelayedResponseDeadline = context.Deadline;
         await Task.Delay(TimeSpan.FromSeconds(2), context.CancellationToken);
         return new Empty();
     }
