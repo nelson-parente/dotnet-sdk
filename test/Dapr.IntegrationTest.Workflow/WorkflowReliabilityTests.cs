@@ -127,14 +127,20 @@ public sealed class WorkflowReliabilityTests
         while (true)
         {
             try { return await operation(); }
-            catch (RpcException ex) when (ex.StatusCode == StatusCode.FailedPrecondition &&
-                                         ex.Status.Detail.Contains("did not find address for actor", StringComparison.Ordinal))
+            catch (RpcException ex) when (IsWorkerUnregistered(ex))
             {
                 // Stream retirement briefly unregisters this worker's workflow actors.
                 await Task.Delay(200, token);
             }
         }
     }
+
+    // Older runtimes report the missing placement entry. Newer runtimes report the missing worker
+    // instead, with StatusCode.Unknown.
+    private static bool IsWorkerUnregistered(RpcException ex) =>
+        (ex.StatusCode == StatusCode.FailedPrecondition &&
+         ex.Status.Detail.Contains("did not find address for actor", StringComparison.Ordinal)) ||
+        ex.Status.Detail.Contains("no workflow worker is connected", StringComparison.Ordinal);
 
     public sealed record Payment(int PaymentAmount);
     public sealed record RaceInput(string? RemainingEvent, int Total);
