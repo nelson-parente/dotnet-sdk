@@ -125,7 +125,7 @@ internal sealed class WorkflowWorker(
             // Create a new version tracker for this turn
             var versionTracker = new WorkflowVersionTracker(allPastEvents);
 
-            if (timelineEvents.Any(e => e.ExecutionTerminated is not null))
+            if (timelineEvents.FirstOrDefault(e => e.ExecutionTerminated is not null)?.ExecutionTerminated is { } terminated)
             {
                 return new WorkflowResponse
                 {
@@ -138,7 +138,8 @@ internal sealed class WorkflowWorker(
                         {
                             CompleteWorkflow = new CompleteWorkflowAction
                             {
-                                WorkflowStatus = OrchestrationStatus.Terminated
+                                WorkflowStatus = OrchestrationStatus.Terminated,
+                                Result = terminated.Input
                             }
                         }
                     }

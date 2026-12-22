@@ -2348,6 +2348,21 @@ public class WorkflowWorkerTests
         Assert.Null(response.Version);
     }
 
+    [Theory]
+    [InlineData("\"bye\"")]
+    [InlineData(null)]
+    public async Task HandleWorkflowResponseAsync_ShouldReturnTerminateOutput_WhenTerminated(string? output)
+    {
+        var response = await InvokeHandleWorkflowResponseAsync(CreateWorkerFor(new StubWorkflowsFactory()), new WorkflowRequest
+        {
+            InstanceId = "i",
+            PastEvents = { new HistoryEvent { ExecutionStarted = new() { Name = "wf" } } },
+            NewEvents = { new HistoryEvent { ExecutionTerminated = new() { Input = output } } }
+        });
+
+        Assert.Equal(output, Assert.Single(response.Actions).CompleteWorkflow.Result);
+    }
+
     private static WorkflowWorker CreateWorkerFor(StubWorkflowsFactory factory) => new(
         CreateGrpcClientMock().Object,
         factory,
