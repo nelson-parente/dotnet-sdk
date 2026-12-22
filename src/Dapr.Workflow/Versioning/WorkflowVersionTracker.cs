@@ -133,6 +133,14 @@ internal sealed class WorkflowVersionTracker
         Patches = { _patchesThisTurn } 
     };
     
+    /// <summary>
+    /// Produces the <see cref="WorkflowVersion"/> for a response that did not run the workflow. The runtime
+    /// stalls a workflow when a response does not repeat the patches in history, so this repeats them.
+    /// </summary>
+    /// <returns>The recorded patches, or null when history has none.</returns>
+    public WorkflowVersion? BuildRecordedVersion() =>
+        _historyPatchSequence.Count == 0 ? null : new() { Patches = { _historyPatchSequence } };
+
     private static List<string> ListAllVersioningPatches(IReadOnlyList<HistoryEvent> events)
     {
         var result = new List<string>();

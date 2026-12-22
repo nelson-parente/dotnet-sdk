@@ -2309,6 +2309,52 @@ public class WorkflowWorkerTests
         Assert.Contains(patchName, response.Version.Patches);
     }
 
+    // The runtime stalls a workflow when a response does not repeat the patches in history.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandleWorkflowResponseAsync_ShouldRepeatRecordedPatches_WhenSuspendedOrTerminated(bool terminate)
+    {
+        var worker = CreateWorkerFor(new StubWorkflowsFactory());
+
+        var response = await InvokeHandleWorkflowResponseAsync(worker, new WorkflowRequest
+        {
+            InstanceId = "i",
+            PastEvents =
+            {
+                new HistoryEvent { WorkflowStarted = new() { Version = new() { Patches = { "p1", "p2" } } } },
+                new HistoryEvent { ExecutionStarted = new() { Name = "wf" } },
+                new HistoryEvent { WorkflowStarted = new() { Version = new() { Patches = { "p3" } } } }
+            },
+            NewEvents = { terminate
+                ? new HistoryEvent { ExecutionTerminated = new() }
+                : new HistoryEvent { ExecutionSuspended = new() } }
+        });
+
+        Assert.Equal(["p1", "p2", "p3"], response.Version.Patches);
+        Assert.False(response.Version.HasName);
+    }
+
+    [Fact]
+    public async Task HandleWorkflowResponseAsync_ShouldNotSendVersion_WhenSuspendedWithoutRecordedPatches()
+    {
+        var response = await InvokeHandleWorkflowResponseAsync(CreateWorkerFor(new StubWorkflowsFactory()), new WorkflowRequest
+        {
+            InstanceId = "i",
+            PastEvents = { new HistoryEvent { ExecutionStarted = new() { Name = "wf" } } },
+            NewEvents = { new HistoryEvent { ExecutionSuspended = new() } }
+        });
+
+        Assert.Null(response.Version);
+    }
+
+    private static WorkflowWorker CreateWorkerFor(StubWorkflowsFactory factory) => new(
+        CreateGrpcClientMock().Object,
+        factory,
+        NullLoggerFactory.Instance,
+        new JsonDaprSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+        new ServiceCollection().BuildServiceProvider());
+
     // -------------------------------------------------------------------------
     // Yield path (workflow not yet complete)
     // -------------------------------------------------------------------------

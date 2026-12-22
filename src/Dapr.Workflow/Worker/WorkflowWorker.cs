@@ -122,12 +122,16 @@ internal sealed class WorkflowWorker(
             // Restore the trace context provided by the sidecar so Activity.Current is non-null
             traceScope = WorkflowTrace.StartOrchestrationTrace(timelineEvents);
             
+            // Create a new version tracker for this turn
+            var versionTracker = new WorkflowVersionTracker(allPastEvents);
+
             if (timelineEvents.Any(e => e.ExecutionTerminated is not null))
             {
                 return new WorkflowResponse
                 {
                     InstanceId = request.InstanceId,
                     CompletionToken = completionToken,
+                    Version = versionTracker.BuildRecordedVersion(),
                     Actions =
                     {
                         new WorkflowAction
@@ -146,11 +150,13 @@ internal sealed class WorkflowWorker(
             if (timelineEvents.LastOrDefault(e => e.ExecutionSuspended is not null ||
                                                  e.ExecutionResumed is not null)?.ExecutionSuspended is not null)
             {
-                return new WorkflowResponse { InstanceId = request.InstanceId, CompletionToken = completionToken };
+                return new WorkflowResponse
+                {
+                    InstanceId = request.InstanceId,
+                    CompletionToken = completionToken,
+                    Version = versionTracker.BuildRecordedVersion()
+                };
             }
-
-            // Create a new version tracker for this turn
-            var versionTracker = new WorkflowVersionTracker(allPastEvents);
 
             var routerRegistry = scope.ServiceProvider.GetService<IWorkflowRouterRegistry>();
             var resolvedFromRouter = false;
