@@ -139,6 +139,57 @@ public class DuplexStreamingRaceTests
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task WriteCanceledByEndedCall_SurfacesResponseStatus(bool encrypt, bool buffered)
+    {
+        using var fixture = new StreamingFixture(encrypt);
+        var writeFailed = NewSignal();
+        fixture.WriteAsync = _ =>
+        {
+            writeFailed.TrySetResult();
+            return Task.FromException(new OperationCanceledException("The call ended before the write finished."));
+        };
+        var expected = new RpcException(new Status(StatusCode.Internal, "Key not found"));
+        fixture.MoveNextAsync = async token =>
+        {
+            // The status arrives after the write already failed.
+            await writeFailed.Task.WaitAsync(token);
+            await Task.Delay(TimeSpan.FromMilliseconds(200), token);
+            throw expected;
+        };
+
+        using var input = new MemoryStream(new byte[] { 1, 2, 3 });
+        var actual = await Assert.ThrowsAsync<RpcException>(
+            () => fixture.ProcessAsync(input, buffered).WaitAsync(fixture.Token));
+
+        Assert.Same(expected, actual);
+        Assert.True(fixture.CallDisposed);
+    }
+
+    [Fact]
+    public async Task WriteFailure_IsThrownWhenTheCallStaysOpen()
+    {
+        using var fixture = new StreamingFixture(encrypt: true);
+        var expected = new IOException("Local write failure");
+        fixture.WriteAsync = _ => Task.FromException(expected);
+        fixture.MoveNextAsync = async token =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return false;
+        };
+
+        using var input = new MemoryStream(new byte[] { 1, 2, 3 });
+        var actual = await Assert.ThrowsAsync<IOException>(
+            () => fixture.ProcessAsync(input).WaitAsync(fixture.Token));
+
+        Assert.Same(expected, actual);
+        Assert.True(fixture.CallDisposed);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task InputFailure_IsThrownToConsumer(bool encrypt)

@@ -20,6 +20,11 @@ namespace Dapr.Cryptography.Encryption;
 
 internal abstract class DuplexStreamProcessor<TRequest, TResponse> : IDisposable, IAsyncDisposable
 {
+    /// <summary>
+    /// How long a failed request write waits for the status of the call.
+    /// </summary>
+    private static readonly TimeSpan CallStatusTimeout = TimeSpan.FromSeconds(5);
+
     private readonly Channel<ReadOnlyMemory<byte>> outputChannel = Channel.CreateUnbounded<ReadOnlyMemory<byte>>();
     private CancellationTokenSource? processingCancellation;
     private CancellationTokenRegistration callCancellation;
@@ -45,21 +50,6 @@ internal abstract class DuplexStreamProcessor<TRequest, TResponse> : IDisposable
         // Disposing the call also interrupts CompleteAsync, which has no cancellation token.
         callCancellation = token.Register(call.Dispose);
 
-        var sending = RunAsync(async () =>
-        {
-            await using var bufferedStream = new BufferedStream(inputStream, blockSize);
-            var buffer = new byte[blockSize];
-            ulong sequenceNumber = 0;
-            int bytesRead;
-            while ((bytesRead = await bufferedStream.ReadAsync(buffer, token)) > 0)
-            {
-                await call.RequestStream.WriteAsync(
-                    createRequest(ByteString.CopyFrom(buffer, 0, bytesRead), sequenceNumber++), token);
-            }
-
-            await call.RequestStream.CompleteAsync();
-        });
-
         var receiving = RunAsync(async () =>
         {
             await foreach (var response in call.ResponseStream.ReadAllAsync(token))
@@ -68,8 +58,42 @@ internal abstract class DuplexStreamProcessor<TRequest, TResponse> : IDisposable
             }
         });
 
+        var sending = RunAsync(async () =>
+        {
+            await using var bufferedStream = new BufferedStream(inputStream, blockSize);
+            var buffer = new byte[blockSize];
+            ulong sequenceNumber = 0;
+            int bytesRead;
+            while ((bytesRead = await bufferedStream.ReadAsync(buffer, token)) > 0)
+            {
+                var request = createRequest(ByteString.CopyFrom(buffer, 0, bytesRead), sequenceNumber++);
+                await SendAsync(() => call.RequestStream.WriteAsync(request, token), receiving, token);
+            }
+
+            await SendAsync(() => call.RequestStream.CompleteAsync(), receiving, token);
+        });
+
         processingTask = CompleteAsync(sending, receiving);
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Runs one operation on the request stream. If the sidecar ends the call during the operation, the
+    /// operation fails with a generic cancellation and only the response stream has the status of the call.
+    /// The receiving half then gets time to publish that status before this failure is published.
+    /// </summary>
+    private static async Task SendAsync(Func<Task> operation, Task receiving, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await operation();
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            await receiving.WaitAsync(CallStatusTimeout, cancellationToken)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw;
+        }
     }
 
     private async Task RunAsync(Func<Task> operation)
