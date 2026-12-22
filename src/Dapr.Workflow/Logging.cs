@@ -73,9 +73,15 @@ internal static partial class Logging
     [LoggerMessage(LogLevel.Error, "Error processing activity '{ActivityName}' for instance '{InstanceId}'")]
     public static partial void LogGrpcProtocolHandlerActivityProcessorError(this ILogger logger, Exception ex, string activityName, string? instanceId);
     
-    [LoggerMessage(LogLevel.Error, "Failed to send activity failure result for '{ActivityName}'")]
+    [LoggerMessage(LogLevel.Error, "Failed to send activity result for '{ActivityName}'")]
     public static partial void LogGrpcProtocolHandlerActivityProcessorFailedToSendError(this ILogger logger, Exception ex, string activityName);
     
+    [LoggerMessage(LogLevel.Error, "Activity result for '{ActivityName}' exceeds the gRPC max message size. Sending an activity failure instead")]
+    public static partial void LogGrpcProtocolHandlerActivityResultTooLarge(this ILogger logger, Exception ex, string activityName);
+
+    [LoggerMessage(LogLevel.Error, "Workflow response for '{InstanceId}' exceeds the gRPC max message size. Failing the workflow instead")]
+    public static partial void LogGrpcProtocolHandlerWorkflowResponseTooLarge(this ILogger logger, Exception ex, string instanceId);
+
     [LoggerMessage(LogLevel.Information, "Receive loop completed, waiting for {Count} active work items")]
     public static partial void LogGrpcProtocolHandlerReceiveLoopCompleted(this ILogger logger, int count);
     

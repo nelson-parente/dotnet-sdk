@@ -389,14 +389,23 @@ internal sealed class GrpcProtocolHandler(
                 result = CreateWorkflowFailureResult(request, completionToken, ex);
             }
 
-            // Delivery failure retires the stream for redelivery, never an application failure.
+            // Delivery failure retires the stream for redelivery, never an application failure. The one
+            // exception is a response that is too large to deliver: running the work again gives the same
+            // response, so a failure is sent in its place (see IsResponseTooLarge).
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var grpcCallOptions = CreateCallOptions(cancellationToken);
-#pragma warning disable CS0612 // Deprecated: kept for compatibility with Dapr runtimes < 1.18 where CompleteWorkflowTask is not available.
-                await _grpcClient.CompleteOrchestratorTaskAsync(result, grpcCallOptions);
-#pragma warning restore CS0612
+                try
+                {
+                    await CompleteWorkflowAsync(result, cancellationToken);
+                }
+                catch (RpcException tooLargeEx) when (IsResponseTooLarge(tooLargeEx))
+                {
+                    _logger.LogGrpcProtocolHandlerWorkflowResponseTooLarge(tooLargeEx, request.InstanceId);
+                    result = CreateWorkflowResponseTooLargeResult(request, completionToken, tooLargeEx);
+                    UpdateHistoryCache(request, result, streamGeneration);
+                    await CompleteWorkflowAsync(result, cancellationToken);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -512,12 +521,23 @@ internal sealed class GrpcProtocolHandler(
                 result = CreateActivityFailureResult(request, completionToken, ex);
             }
 
-            // Delivery failure retires the stream for redelivery, never an application failure.
+            // Delivery failure retires the stream for redelivery, never an application failure. The one
+            // exception is a response that is too large to deliver: running the work again gives the same
+            // response, so a failure is sent in its place (see IsResponseTooLarge).
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var grpcCallOptions = CreateCallOptions(cancellationToken);
-                await _grpcClient.CompleteActivityTaskAsync(result, grpcCallOptions);
+                try
+                {
+                    await _grpcClient.CompleteActivityTaskAsync(result, CreateCallOptions(cancellationToken));
+                }
+                catch (RpcException tooLargeEx) when (IsResponseTooLarge(tooLargeEx))
+                {
+                    WorkflowTrace.SetCurrentError(tooLargeEx);
+                    _logger.LogGrpcProtocolHandlerActivityResultTooLarge(tooLargeEx, request.Name);
+                    result = CreateActivityResultTooLargeResult(request, completionToken, tooLargeEx);
+                    await _grpcClient.CompleteActivityTaskAsync(result, CreateCallOptions(cancellationToken));
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -550,6 +570,79 @@ internal sealed class GrpcProtocolHandler(
                 ErrorType = ex.GetType().FullName ?? "Exception",
                 ErrorMessage = ex.Message,
                 StackTrace = ex.StackTrace
+            }
+        };
+
+    /// <summary>
+    /// Sends the response of a workflow turn to the sidecar.
+    /// </summary>
+    private async Task CompleteWorkflowAsync(WorkflowResponse response, CancellationToken cancellationToken)
+    {
+#pragma warning disable CS0612 // Deprecated: kept for compatibility with Dapr runtimes < 1.18 where CompleteWorkflowTask is not available.
+        await _grpcClient.CompleteOrchestratorTaskAsync(response, CreateCallOptions(cancellationToken));
+#pragma warning restore CS0612
+    }
+
+    /// <summary>
+    /// The error type of the failure that is sent in place of a response that is too large to deliver.
+    /// The other Dapr workflow SDKs use the same name.
+    /// </summary>
+    private const string ResultTooLargeErrorType = "ResultTooLarge";
+
+    /// <summary>
+    /// Returns true when a response was refused because it is larger than the gRPC message size limit,
+    /// for example a result over the sidecar's --max-body-size. The sidecar never recorded the response,
+    /// and neither sending it again nor running the work again can succeed. gRPC answers ResourceExhausted
+    /// for a rate limit too, so the two are told apart by the message: "larger than max" comes from the
+    /// sidecar (grpc-go), "maximum configured message size" from this client's own send limit (grpc-dotnet).
+    /// </summary>
+    private static bool IsResponseTooLarge(RpcException ex) =>
+        ex.StatusCode == StatusCode.ResourceExhausted &&
+        (ex.Status.Detail.Contains("larger than max", StringComparison.OrdinalIgnoreCase) ||
+         ex.Status.Detail.Contains("maximum configured message size", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Creates the failure details for a response that is too large to deliver.
+    /// </summary>
+    private static TaskFailureDetails CreateResponseTooLargeFailureDetails(string responseKind, RpcException ex) =>
+        new()
+        {
+            ErrorType = ResultTooLargeErrorType,
+            ErrorMessage = $"{responseKind} exceeds gRPC max message size: {ex.Status.Detail}"
+        };
+
+    /// <summary>
+    /// Creates an activity failure response for an activity result that is too large to deliver.
+    /// </summary>
+    private static ActivityResponse CreateActivityResultTooLargeResult(ActivityRequest request, string completionToken,
+        RpcException ex) =>
+        new()
+        {
+            InstanceId = request.WorkflowInstance.InstanceId,
+            TaskId = request.TaskId,
+            CompletionToken = completionToken,
+            FailureDetails = CreateResponseTooLargeFailureDetails("Activity result", ex)
+        };
+
+    /// <summary>
+    /// Creates a workflow failure response for a workflow response that is too large to deliver.
+    /// </summary>
+    private static WorkflowResponse CreateWorkflowResponseTooLargeResult(WorkflowRequest request, string completionToken,
+        RpcException ex) =>
+        new()
+        {
+            InstanceId = request.InstanceId,
+            CompletionToken = completionToken,
+            Actions =
+            {
+                new WorkflowAction
+                {
+                    CompleteWorkflow = new CompleteWorkflowAction
+                    {
+                        WorkflowStatus = OrchestrationStatus.Failed,
+                        FailureDetails = CreateResponseTooLargeFailureDetails("Workflow response", ex)
+                    }
+                }
             }
         };
 

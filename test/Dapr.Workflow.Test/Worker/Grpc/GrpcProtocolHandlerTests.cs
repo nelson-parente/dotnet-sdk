@@ -1309,6 +1309,235 @@ public sealed class GrpcProtocolHandlerTests
             a => a.CompleteWorkflow?.WorkflowStatus == OrchestrationStatus.Failed);
     }
 
+    /// <summary>
+    /// The sidecar refuses an activity result that is larger than its gRPC message size limit
+    /// (ResourceExhausted). The result was never recorded and can never be delivered, so the
+    /// handler must report an activity failure instead. Otherwise the workflow waits forever.
+    /// </summary>
+    [Fact]
+    public async Task StartAsync_ShouldSendActivityFailure_WhenActivityResultIsTooLarge()
+    {
+        var grpcClientMock = CreateGrpcClientMock();
+        const string completionToken = "tok-1";
+
+        var workItems = new[]
+        {
+            new WorkItem
+            {
+                ActivityRequest = new ActivityRequest
+                {
+                    Name = "big",
+                    TaskId = 7,
+                    WorkflowInstance = new WorkflowInstance { InstanceId = "i-big" }
+                },
+                CompletionToken = completionToken
+            }
+        };
+
+        grpcClientMock
+            .Setup(x => x.GetWorkItems(It.IsAny<GetWorkItemsRequest>(), It.IsAny<CallOptions>()))
+            .Returns(CreateServerStreamingCall(workItems));
+
+        // The first delivery fails the way daprd fails a result over its --max-body-size.
+        var responses = new ConcurrentQueue<ActivityResponse>();
+        grpcClientMock
+            .Setup(x => x.CompleteActivityTaskAsync(It.IsAny<ActivityResponse>(), It.IsAny<CallOptions>()))
+            .Returns<ActivityResponse, CallOptions>((r, _) =>
+            {
+                responses.Enqueue(r);
+                if (responses.Count == 1)
+                {
+                    throw new RpcException(new Status(StatusCode.ResourceExhausted,
+                        "grpc: received message larger than max (6291527 vs. 4194304)"));
+                }
+
+                return CreateAsyncUnaryCall(new CompleteTaskResponse());
+            });
+
+        var handler = new GrpcProtocolHandler(grpcClientMock.Object, NullLoggerFactory.Instance);
+
+        await RunHandlerUntilAsync(
+            handler,
+            workflowHandler: (_, _) => Task.FromResult(new WorkflowResponse()),
+            activityHandler: (req, tok) => Task.FromResult(new ActivityResponse
+            {
+                InstanceId = req.WorkflowInstance.InstanceId,
+                TaskId = req.TaskId,
+                Result = new string('x', 64),
+                CompletionToken = tok
+            }),
+            untilCondition: () => responses.Count >= 2,
+            timeout: TimeSpan.FromSeconds(2));
+
+        Assert.Equal(2, responses.Count);
+        var sent = responses.ToArray();
+        Assert.Null(sent[0].FailureDetails);
+        var failure = sent[1];
+        Assert.Equal("i-big", failure.InstanceId);
+        Assert.Equal(7, failure.TaskId);
+        Assert.Equal(completionToken, failure.CompletionToken);
+        Assert.True(string.IsNullOrEmpty(failure.Result));
+        Assert.NotNull(failure.FailureDetails);
+        Assert.Equal("ResultTooLarge", failure.FailureDetails.ErrorType);
+        Assert.Contains("Activity result exceeds gRPC max message size", failure.FailureDetails.ErrorMessage);
+        Assert.Contains("6291527 vs. 4194304", failure.FailureDetails.ErrorMessage);
+    }
+
+    /// <summary>
+    /// When the failure cannot be delivered either, or when ResourceExhausted is not about the message
+    /// size (a rate limit), the handler retires the stream, so that the sidecar runs the activity again.
+    /// </summary>
+    [Theory]
+    [InlineData("grpc: received message larger than max (6291527 vs. 4194304)", 2)]
+    [InlineData("Sending message exceeds the maximum configured message size.", 2)]
+    [InlineData("too many requests", 1)]
+    public async Task StartAsync_ShouldRetireStream_WhenActivityResponseCannotBeDelivered(string detail, int expectedDeliveries)
+    {
+        var grpcClientMock = CreateGrpcClientMock();
+
+        var workItems = new[]
+        {
+            new WorkItem
+            {
+                ActivityRequest = new ActivityRequest
+                {
+                    Name = "big",
+                    TaskId = 8,
+                    WorkflowInstance = new WorkflowInstance { InstanceId = "i-big" }
+                }
+            }
+        };
+
+        // Only the first stream carries the work item. It stays open, so only a retired stream makes
+        // the handler open a second one.
+        var streamCount = 0;
+        grpcClientMock
+            .Setup(x => x.GetWorkItems(It.IsAny<GetWorkItemsRequest>(), It.IsAny<CallOptions>()))
+            .Returns(() => CreateServerStreamingCallFromReader(
+                new OpenEndedStreamReader(Interlocked.Increment(ref streamCount) == 1 ? workItems : [])));
+
+        var responses = new ConcurrentQueue<ActivityResponse>();
+        grpcClientMock
+            .Setup(x => x.CompleteActivityTaskAsync(It.IsAny<ActivityResponse>(), It.IsAny<CallOptions>()))
+            .Callback<ActivityResponse, CallOptions>((r, _) => responses.Enqueue(r))
+            .Throws(new RpcException(new Status(StatusCode.ResourceExhausted, detail)));
+
+        var handler = new GrpcProtocolHandler(grpcClientMock.Object, NullLoggerFactory.Instance);
+
+        await RunHandlerUntilAsync(
+            handler,
+            workflowHandler: (_, _) => Task.FromResult(new WorkflowResponse()),
+            activityHandler: (req, tok) => Task.FromResult(new ActivityResponse
+            {
+                InstanceId = req.WorkflowInstance.InstanceId,
+                TaskId = req.TaskId,
+                Result = "big",
+                CompletionToken = tok
+            }),
+            untilCondition: () => Volatile.Read(ref streamCount) >= 2,
+            timeout: TimeSpan.FromSeconds(20));
+
+        var sent = responses.ToArray();
+        Assert.Equal(expectedDeliveries, sent.Length);
+        Assert.Null(sent[0].FailureDetails);
+        Assert.All(sent.Skip(1), r => Assert.Equal("ResultTooLarge", r.FailureDetails.ErrorType));
+    }
+
+    /// <summary>
+    /// Returns its items, then stays open until the stream is canceled, as a sidecar's stream does.
+    /// </summary>
+    private sealed class OpenEndedStreamReader(IEnumerable<WorkItem> items) : IAsyncStreamReader<WorkItem>
+    {
+        private readonly IEnumerator<WorkItem> _enumerator = items.GetEnumerator();
+
+        public WorkItem Current => _enumerator.Current;
+
+        public async Task<bool> MoveNext(CancellationToken cancellationToken)
+        {
+            if (_enumerator.MoveNext())
+            {
+                return true;
+            }
+
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Same as the activity case, for a workflow turn whose response is larger than the sidecar's
+    /// gRPC message size limit: the handler must fail the workflow instead of leaving it waiting.
+    /// </summary>
+    [Fact]
+    public async Task StartAsync_ShouldFailWorkflow_WhenWorkflowResponseIsTooLarge()
+    {
+        var grpcClientMock = CreateGrpcClientMock();
+        const string completionToken = "wf-tok";
+
+        var workItems = new[]
+        {
+            new WorkItem
+            {
+                WorkflowRequest = new WorkflowRequest { InstanceId = "i-wf-big" },
+                CompletionToken = completionToken
+            }
+        };
+
+        grpcClientMock
+            .Setup(x => x.GetWorkItems(It.IsAny<GetWorkItemsRequest>(), It.IsAny<CallOptions>()))
+            .Returns(CreateServerStreamingCall(workItems));
+
+        var responses = new ConcurrentQueue<WorkflowResponse>();
+        grpcClientMock
+            .Setup(x => x.CompleteOrchestratorTaskAsync(It.IsAny<WorkflowResponse>(), It.IsAny<CallOptions>()))
+            .Returns<WorkflowResponse, CallOptions>((r, _) =>
+            {
+                responses.Enqueue(r);
+                if (responses.Count == 1)
+                {
+                    throw new RpcException(new Status(StatusCode.ResourceExhausted,
+                        "grpc: received message larger than max (5000000 vs. 4194304)"));
+                }
+
+                return CreateAsyncUnaryCall(new CompleteTaskResponse());
+            });
+
+        var handler = new GrpcProtocolHandler(grpcClientMock.Object, NullLoggerFactory.Instance);
+
+        await RunHandlerUntilAsync(
+            handler,
+            workflowHandler: (req, tok) => Task.FromResult(new WorkflowResponse
+            {
+                InstanceId = req.InstanceId,
+                CompletionToken = tok,
+                Actions =
+                {
+                    new WorkflowAction
+                    {
+                        CompleteWorkflow = new CompleteWorkflowAction
+                        {
+                            WorkflowStatus = OrchestrationStatus.Completed,
+                            Result = new string('x', 64)
+                        }
+                    }
+                }
+            }),
+            activityHandler: (_, _) => Task.FromResult(new ActivityResponse()),
+            untilCondition: () => responses.Count >= 2,
+            timeout: TimeSpan.FromSeconds(2));
+
+        Assert.Equal(2, responses.Count);
+        var failure = responses.ToArray()[1];
+        Assert.Equal("i-wf-big", failure.InstanceId);
+        Assert.Equal(completionToken, failure.CompletionToken);
+        var action = Assert.Single(failure.Actions);
+        Assert.NotNull(action.CompleteWorkflow);
+        Assert.Equal(OrchestrationStatus.Failed, action.CompleteWorkflow.WorkflowStatus);
+        Assert.Equal("ResultTooLarge", action.CompleteWorkflow.FailureDetails.ErrorType);
+        Assert.Contains("Workflow response exceeds gRPC max message size",
+            action.CompleteWorkflow.FailureDetails.ErrorMessage);
+    }
+
     [Fact]
     public async Task DelayOrStopAsync_ShouldSwallowCancellation_WhenTokenIsCanceled()
     {
