@@ -30,6 +30,7 @@ namespace Dapr.Testcontainers.Containers;
 /// </summary>
 public sealed class OllamaContainer : IAsyncStartable
 {
+    private const int MaxPullAttempts = 3;
 	private const int InternalPort = 11434;
     private readonly string _containerName = $"ollama-{Guid.NewGuid():N}";
 
@@ -95,12 +96,29 @@ public sealed class OllamaContainer : IAsyncStartable
         if (await IsModelAvailableAsync(httpClient, model, cancellationToken))
             return;
 
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await PullModelAsync(httpClient, model, cancellationToken);
+                return;
+            }
+            catch (Exception ex) when (attempt < MaxPullAttempts && (ex is HttpRequestException or InvalidOperationException))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5 * attempt), cancellationToken);
+            }
+        }
+    }
+
+    private static async Task PullModelAsync(HttpClient httpClient, string model, CancellationToken cancellationToken)
+    {
         var payload = JsonSerializer.Serialize(new { name = model });
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         using var response = await httpClient.PostAsync("/api/pull", content, cancellationToken);
         response.EnsureSuccessStatusCode();
 
-        await DrainResponseAsync(response.Content, cancellationToken);
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        await ReadPullProgressAsync(stream, model, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -162,16 +180,21 @@ public sealed class OllamaContainer : IAsyncStartable
         return false;
     }
 
-    private static async Task DrainResponseAsync(HttpContent content, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads the progress of a model pull. Ollama reports a failed pull as a line in the stream, after it already
+    /// returned status code 200.
+    /// </summary>
+    internal static async Task ReadPullProgressAsync(Stream stream, string model, CancellationToken cancellationToken)
     {
-        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
-        var buffer = new byte[8192];
-
-        while (true)
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken);
-            if (read == 0)
-                break;
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+
+            using var progress = JsonDocument.Parse(line);
+            if (progress.RootElement.TryGetProperty("error", out var error))
+                throw new InvalidOperationException($"Ollama failed to pull the model '{model}': {error}");
         }
     }
 
