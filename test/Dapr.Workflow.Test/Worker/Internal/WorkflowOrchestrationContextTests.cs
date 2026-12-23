@@ -331,6 +331,10 @@ public class WorkflowOrchestrationContextTests
 
         var value = await task;
         Assert.Equal(42, value);
+
+        // The history has no TaskScheduled event for the task, so the worker must report it.
+        var action = Assert.Single(context.PendingActions);
+        Assert.Equal("MyActivity", action.ScheduleTask.Name);
     }
 
     [Fact]

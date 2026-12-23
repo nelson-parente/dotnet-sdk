@@ -57,6 +57,7 @@ internal sealed class WorkflowOrchestrationContext : WorkflowContext, IWorkflowF
     // tasks must use what history recorded rather than what the current
     // derivation produces.
     private readonly Dictionary<int, string> _persistedTaskExecutionIds = [];
+    private readonly HashSet<int> _persistedTaskIds = [];
     private readonly Dictionary<string, int> _executionIdToTaskId = new(StringComparer.Ordinal);
     private readonly SortedDictionary<int, WorkflowAction> _pendingActions = [];
     private readonly IDaprSerializer _workflowSerializer;
@@ -235,17 +236,6 @@ internal sealed class WorkflowOrchestrationContext : WorkflowContext, IWorkflowF
 
         var router = CreateRouter(options?.TargetAppId);
         
-        // If the completion arrived before we registered the task, consume it now
-        if (TryTakeUnmatchedCompletion(taskExecutionId, taskId, out var earlyCompletion) ||
-            _unmatchedCompletions.Remove(taskId, out earlyCompletion))
-        {
-            _consumedActivityCompletions.Add(GetTaskScheduledId(earlyCompletion));
-            if (TryGetTaskExecutionId(earlyCompletion, out var earlyRecorded))
-                onTaskExecutionId?.Invoke(earlyRecorded);
-            _logger.LogDebug("Found early completion in buffer for task {TaskId} ({ActivityName})", taskId, name);
-            return await HandleHistoryMatch<T>(name, earlyCompletion, taskId);
-        }
-
         var scheduleTaskAction = new ScheduleTaskAction
         {
             Name = name,
@@ -265,12 +255,31 @@ internal sealed class WorkflowOrchestrationContext : WorkflowContext, IWorkflowF
             };
         }
 
-        _pendingActions.Add(taskId, new WorkflowAction
+        var hasEarlyCompletion = TryTakeUnmatchedCompletion(taskExecutionId, taskId, out var earlyCompletion) ||
+            _unmatchedCompletions.Remove(taskId, out earlyCompletion);
+
+        // The sidecar can deliver a completion before it has saved the TaskScheduled event: it dispatches a
+        // turn's activities before it saves the turn. Report the task then too, or the sidecar drops the
+        // completion and the task is never in the history.
+        if (!hasEarlyCompletion || !_persistedTaskIds.Contains(taskId))
         {
-            Id = taskId,
-            ScheduleTask = scheduleTaskAction,
-            Router = router
-        });
+            _pendingActions.Add(taskId, new WorkflowAction
+            {
+                Id = taskId,
+                ScheduleTask = scheduleTaskAction,
+                Router = router
+            });
+        }
+
+        // If the completion arrived before we registered the task, consume it now
+        if (hasEarlyCompletion)
+        {
+            _consumedActivityCompletions.Add(GetTaskScheduledId(earlyCompletion!));
+            if (TryGetTaskExecutionId(earlyCompletion!, out var earlyRecorded))
+                onTaskExecutionId?.Invoke(earlyRecorded);
+            _logger.LogDebug("Found early completion in buffer for task {TaskId} ({ActivityName})", taskId, name);
+            return await HandleHistoryMatch<T>(name, earlyCompletion!, taskId);
+        }
 
         var tcs = new TaskCompletionSource<HistoryEvent>();
         _openTasks.Add(taskId, tcs);
@@ -903,6 +912,7 @@ internal sealed class WorkflowOrchestrationContext : WorkflowContext, IWorkflowF
         var eventId = historyEvent.EventId;
         while (TryDropOptionalTimerAt(eventId)) { }
         _pendingActions.Remove(eventId);
+        _persistedTaskIds.Add(eventId);
 
         // Record the scheduling-time TaskExecutionId and, when the workflow code
         // already re-registered this task under a re-derived ID, re-point the
