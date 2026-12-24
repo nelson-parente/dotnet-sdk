@@ -533,7 +533,7 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
     private async Task WaitForActorRuntimeAsync()
     {
         using var cts = new CancellationTokenSource(Timeout);
-        RpcException? lastError = null;
+        Exception? lastError = null;
         while (!cts.IsCancellationRequested)
         {
             // Bound each attempt, so that one call that never returns does not use the whole timeout.
@@ -544,9 +544,15 @@ public sealed partial class RealSidecarActorTests : IAsyncLifetime
                 await client!.InvokeActorAsync(CreateInvoke("ProtocolActor", "ready", "Ping", ReadOnlyMemory<byte>.Empty), cancellationToken: attempt.Token);
                 return;
             }
-            catch (RpcException ex)
+            catch (Exception ex) when (ex is RpcException or OperationCanceledException)
             {
+                // ActorPlacementInterceptor throws OperationCanceledException if the attempt ends during its delay.
                 lastError = ex;
+                if (attempt.IsCancellationRequested)
+                {
+                    TestContext.Current.TestOutputHelper?.WriteLine($"Readiness attempt used its {ReadinessAttemptTimeout.TotalSeconds:F0} s limit: {ex.Message}");
+                }
+
                 await Task.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None);
             }
         }
